@@ -1,0 +1,17 @@
+{
+ "name": "wsod_wsddn",
+ "group": "WSL_A",
+ "stage": "S-train",
+ "verdict": "pass",
+ "reason": "converged, mAP50 above objectness alone",
+ "metric": "val mAP50 (Car, Pedestrian, Cyclist)",
+ "value": 0.0017,
+ "chance": 0.0002,
+ "first10_loss": 0.44499,
+ "last10_loss": 0.17652,
+ "gpu_h": 0.044,
+ "gpu": "1",
+ "seed": 777,
+ "date": "2026-12-22 10:56",
+ "notes": "WSDDN (Bilen & Vedaldi 2016): classification softmax over classes x detection softmax over proposals, image score = sum over proposals, BCE with the image labels; CorLoc (val, present classes) 0.035; 5011 train frames with image-level labels, 6000 steps; seed 777"
+}
