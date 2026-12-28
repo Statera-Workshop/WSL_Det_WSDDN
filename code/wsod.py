@@ -34,6 +34,14 @@ NOTES = {
     "mist": "MIST (Ren et al. 2020): multiple pseudo boxes per class (top 15 % of proposals, NMS 0.2) for the "
             "refinement streams + a box-regression branch trained on them (applied at inference). Workshop: no "
             "Concrete DropBlock",
+    "c_midn": "C-MIDN (Gao et al. 2019): two coupled MIDN (WSDDN) branches; the second sees the proposals with the "
+              "first branch's top proposal per present class and its IoU >= 0.5 neighbours suppressed; the mean of "
+              "both feeds 3 OICR refinement streams",
+    "melm": "MELM (Wan et al. 2018) reduced: WSDDN + minimum-entropy term (0.1 x entropy of the per-class proposal "
+            "distribution for present classes) + 3 OICR refinement streams. Workshop: no clique partition",
+    "c_wsl": "C-WSL (Gao et al. 2018): count-guided - per present class as many pseudo boxes as the image's object "
+             "count (counts derived from the boxes, a weak count label), top proposals after NMS 0.3, for 3 OICR "
+             "refinement streams",
     "wsod2": "WSOD2 (Zeng et al. 2019): OICR whose pseudo-label weights combine top-down scores with bottom-up "
              "evidence (proposal objectness), the mix moving from bottom-up to top-down over training. Workshop: "
              "edge-density objectness as the bottom-up evidence (paper: superpixel straddling, edges, contrast)",
@@ -90,6 +98,7 @@ class Net(nn.Module):
         rois = torch.cat([torch.cat([torch.full((len(b), 1), float(i), device=x.device), b], 1)
                           for i, b in enumerate(boxes)])
         h = self.fc(roi_align(f, rois, 7, 1 / 16, aligned=True))
+        self.h = h
         n, p = len(boxes), boxes.shape[1]
         c = F.softmax(self.cls(h), 1).view(n, p, NC)
         d = F.softmax(self.det(h).view(n, p, NC), 1)
@@ -98,7 +107,7 @@ class Net(nn.Module):
         return c * d, refs, reg
 
 
-def pseudo(prev, boxes, labels, mode, w_bu=None, alpha=1.0):
+def pseudo(prev, boxes, labels, mode, w_bu=None, alpha=1.0, counts=None):
     """prev [N, P, C] class scores -> targets [N, P] (C = background) and weights [N, P]; for 'mist' also boxes."""
     n, p, _ = prev.shape
     tgt = torch.full((n, p), NC, dtype=torch.long, device=prev.device)
@@ -115,6 +124,9 @@ def pseudo(prev, boxes, labels, mode, w_bu=None, alpha=1.0):
                 k = max(1, int(0.15 * p))
                 top = sc.topk(k).indices
                 keep = top[nms(boxes[i][top], sc[top], 0.2)]
+            elif mode == "count":
+                top = sc.topk(min(50, p)).indices
+                keep = top[nms(boxes[i][top], sc[top], 0.3)][: max(1, int(counts[i, c]))]
             elif mode == "pcl":
                 top = sc.topk(min(10, p)).indices
                 keep = top[nms(boxes[i][top], sc[top], 0.4)][:3]
@@ -177,12 +189,15 @@ def main():
         return finish(run, "blocked", f"data: {e}", notes=NOTES[m])
     xtr, btr = torch.from_numpy(z["x_train"]), torch.from_numpy(z["b_train"])
     xva, bva = torch.from_numpy(z["x_val"]), torch.from_numpy(z["b_val"])
-    lab = torch.stack([torch.bincount(b[b[:, 0] >= 0][:, 0].long(), minlength=NC).clamp(max=1) for b in btr]).float()
+    cnt = torch.stack([torch.bincount(b[b[:, 0] >= 0][:, 0].long(), minlength=NC) for b in btr]).float()
+    lab = cnt.clamp(max=1)
     try:
         net = Net(k_ref=0 if m == "wsddn" else 3, reg=m == "mist").to(dev)
     except Exception as e:
         return finish(run, "blocked", f"backbone weights: {type(e).__name__}", notes=NOTES[m])
-    opt = torch.optim.SGD(net.parameters(), 1e-3, momentum=0.9, weight_decay=5e-4)
+    cls2, det2 = nn.Linear(1024, NC).to(dev), nn.Linear(1024, NC).to(dev)
+    opt = torch.optim.SGD(list(net.parameters()) + (list(cls2.parameters()) + list(det2.parameters())
+                          if m == "c_midn" else []), 1e-3, momentum=0.9, weight_decay=5e-4)
     step = 0
     for step in range(a.steps):
         i = rng.choice(len(xtr), a.bs)
@@ -196,14 +211,30 @@ def main():
         img = sc.sum(1).clamp(1e-6, 1 - 1e-6)
         loss = F.binary_cross_entropy(img, y)
         prev = sc
+        if m == "c_midn":
+            n_, p_ = boxes.shape[:2]
+            dl2 = det2(net.h).view(n_, p_, NC)
+            with torch.no_grad():
+                sup = torch.zeros(n_, p_, NC, dtype=torch.bool, device=dev)
+                for i_ in range(n_):
+                    for c in torch.where(y[i_] > 0)[0]:
+                        j_ = sc[i_, :, c].argmax()
+                        sup[i_, :, c] = iou(boxes[i_], boxes[i_][j_][None])[:, 0] >= 0.5
+            sc2 = F.softmax(cls2(net.h), 1).view(n_, p_, NC) * F.softmax(dl2.masked_fill(sup, -1e4), 1)
+            loss = loss + F.binary_cross_entropy(sc2.sum(1).clamp(1e-6, 1 - 1e-6), y)
+            prev = (sc + sc2) / 2
+        if m == "melm":
+            pd = sc / sc.sum(1, keepdim=True).clamp_min(1e-6)
+            ent = -(pd * pd.clamp_min(1e-8).log()).sum(1)
+            loss = loss + 0.1 * (ent * y).sum() / y.sum().clamp_min(1)
         bu = None
         if m == "wsod2":
             o = obj - obj.min(1, keepdim=True).values
             bu = o / o.max(1, keepdim=True).values.clamp_min(1e-6)
         for k, r in enumerate(refs):
             alpha = min(1.0, step / (0.5 * a.steps)) if m == "wsod2" else 1.0
-            tgt, wt, gts = pseudo(prev.detach(), boxes, y, "mist" if m == "mist" else ("pcl" if m == "pcl" else "oicr"),
-                                  bu, alpha)
+            mode = {"mist": "mist", "pcl": "pcl", "c_wsl": "count"}.get(m, "oicr")
+            tgt, wt, gts = pseudo(prev.detach(), boxes, y, mode, bu, alpha, counts=cnt[i].to(dev))
             lp = -torch.log(r.gather(2, tgt[..., None])[..., 0].clamp_min(1e-6))
             if m == "pcl":                                                 # cluster-level loss for fg members
                 fg = tgt < NC
