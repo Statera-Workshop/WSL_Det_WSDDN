@@ -42,6 +42,10 @@ NOTES = {
     "c_wsl": "C-WSL (Gao et al. 2018): count-guided - per present class as many pseudo boxes as the image's object "
              "count (counts derived from the boxes, a weak count label), top proposals after NMS 0.3, for 3 OICR "
              "refinement streams",
+    "casd": "CASD (Huang et al. 2020) reduced: comprehensive attention self-distillation over the flip "
+            "transformation - the WSDDN and refinement scores of the image and of its flipped copy (flipped "
+            "proposals) are tied by MSE (weight 1) and their average gives the pseudo labels of 3 OICR streams. "
+            "Workshop: no multi-scale / layer-wise attention maps",
     "wsod2": "WSOD2 (Zeng et al. 2019): OICR whose pseudo-label weights combine top-down scores with bottom-up "
              "evidence (proposal objectness), the mix moving from bottom-up to top-down over training. Workshop: "
              "edge-density objectness as the bottom-up evidence (paper: superpixel straddling, edges, contrast)",
@@ -211,6 +215,13 @@ def main():
         img = sc.sum(1).clamp(1e-6, 1 - 1e-6)
         loss = F.binary_cross_entropy(img, y)
         prev = sc
+        if m == "casd":
+            bf = boxes.clone()
+            bf[..., 0], bf[..., 2] = x.shape[-1] - 1 - boxes[..., 2], x.shape[-1] - 1 - boxes[..., 0]
+            scf, refsf, _ = net(x.flip(-1), bf)
+            loss = loss + F.binary_cross_entropy(scf.sum(1).clamp(1e-6, 1 - 1e-6), y) + F.mse_loss(sc, scf) + \
+                sum(F.mse_loss(r_, rf_) for r_, rf_ in zip(refs, refsf))
+            prev = (sc + scf) / 2
         if m == "c_midn":
             n_, p_ = boxes.shape[:2]
             dl2 = det2(net.h).view(n_, p_, NC)
@@ -257,7 +268,7 @@ def main():
                     if pos.any():
                         lr = lr + F.smooth_l1_loss(reg[i_][pos], deltas(boxes[i_][pos], gts[i_][j[pos], :4]))
                 loss = loss + lr
-            prev = r[..., :NC]
+            prev = r[..., :NC] if m != "casd" else (r[..., :NC] + refsf[k][..., :NC].detach()) / 2
         opt.zero_grad()
         loss.backward()
         torch.nn.utils.clip_grad_norm_(net.parameters(), 10.0)
