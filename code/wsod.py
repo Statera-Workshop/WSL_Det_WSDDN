@@ -42,6 +42,10 @@ NOTES = {
     "c_wsl": "C-WSL (Gao et al. 2018): count-guided - per present class as many pseudo boxes as the image's object "
              "count (counts derived from the boxes, a weak count label), top proposals after NMS 0.3, for 3 OICR "
              "refinement streams",
+    "w2f": "W2F (Zhang et al. 2018) reduced: OICR (3 streams) as the weak detector, then pseudo ground-truth mining "
+           "on the training images (per present class: the top box and every box >= 0.5 x its score after NMS "
+           "0.3, at most 6), and a fully-supervised detector (detkit CenterNet, ImageNet ResNet-18) trained on "
+           "the mined boxes for half the budget; the CenterNet is evaluated",
     "casd": "CASD (Huang et al. 2020) reduced: comprehensive attention self-distillation over the flip "
             "transformation - the WSDDN and refinement scores of the image and of its flipped copy (flipped "
             "proposals) are tied by MSE (weight 1) and their average gives the pseudo labels of 3 OICR streams. "
@@ -244,7 +248,7 @@ def main():
             bu = o / o.max(1, keepdim=True).values.clamp_min(1e-6)
         for k, r in enumerate(refs):
             alpha = min(1.0, step / (0.5 * a.steps)) if m == "wsod2" else 1.0
-            mode = {"mist": "mist", "pcl": "pcl", "c_wsl": "count"}.get(m, "oicr")
+            mode = {"mist": "mist", "pcl": "pcl", "c_wsl": "count"}.get(m, "oicr")       # w2f: OICR first
             tgt, wt, gts = pseudo(prev.detach(), boxes, y, mode, bu, alpha, counts=cnt[i].to(dev))
             lp = -torch.log(r.gather(2, tgt[..., None])[..., 0].clamp_min(1e-6))
             if m == "pcl":                                                 # cluster-level loss for fg members
@@ -297,6 +301,37 @@ def main():
                     corloc.append(float(iou(top[None], g[g[:, 0] == c][:, 1:]).max() >= 0.5))
     gts = [g[g[:, 0] >= 0] for g in bva]
     val, ref = map50(dets, gts), map50(base, gts)
+    if m == "w2f":                                              # weak -> full: mine pseudo GT, train CenterNet
+        from detkit import CenterNet, det_loss, evaluate, targets
+        mined = torch.full((len(xtr), 24, 5), -1.0)
+        with torch.no_grad():
+            for j in range(0, len(xtr), 8):
+                x = to_x(xtr[j:j + 8].to(dev))
+                boxes, _ = proposals(x)
+                sc, refs, reg = net(x, boxes)
+                final = sum(r[..., :NC] for r in refs) / len(refs)
+                for i_ in range(len(x)):
+                    rows = []
+                    for c in torch.where(lab[j + i_] > 0)[0]:
+                        s_ = final[i_][:, c]
+                        keep = nms(boxes[i_], s_, 0.3)
+                        keep = keep[s_[keep] >= 0.5 * s_[keep[0]]][:6]
+                        for k_ in keep:
+                            rows.append(torch.cat([c.float()[None].cpu(), boxes[i_][k_].cpu()]))
+                    if rows:
+                        rr = torch.stack(rows)[:24]
+                        mined[j + i_, :len(rr)] = rr
+        det = CenterNet().to(dev)
+        od = torch.optim.AdamW(det.parameters(), 2e-4, weight_decay=1e-4)
+        for k_ in range(a.steps // 2):
+            i = rng.choice(len(xtr), 8)
+            l_ = det_loss(det(to_x(xtr[i].to(dev))), targets(mined[i], dev))
+            od.zero_grad()
+            l_.backward()
+            od.step()
+            if k_ % 25 == 0:
+                run.log(step + 1 + k_, loss_det=l_.item())
+        val = evaluate(det, xva, bva, dev)
     conv = loss_decreased(run)
     ok = conv and val > ref
     reason = "converged, mAP50 above objectness alone" if ok else ("no loss decrease" if not conv else
